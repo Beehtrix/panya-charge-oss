@@ -2,6 +2,7 @@ package ocpp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -48,9 +49,15 @@ type activeSessionRepo interface {
 	GetActiveSession(ctx context.Context, chargerID string, connectorID int) (*session.Session, error)
 }
 
+// ErrLocalOnlyAction refuses to send an action the outbound policy keeps
+// local. AGENTS.md states that SetChargingProfile is local-only; this error is
+// what enforces it in code instead of leaving it to the policy table.
+var ErrLocalOnlyAction = errors.New("relay: local-only action must not be forwarded upstream")
+
 type UpstreamRelay struct {
 	mu            sync.RWMutex
 	clients       map[string]*relayEntry
+	policy        proxy.Policy
 	repo          proxyConfigReader
 	commander     DownstreamCommander
 	sessions      activeSessionRepo
@@ -68,9 +75,16 @@ func NewUpstreamRelay(repo proxyConfigReader, logger *slog.Logger) *UpstreamRela
 	return &UpstreamRelay{
 		clients:    make(map[string]*relayEntry),
 		mvLastSent: make(map[string]time.Time),
+		policy:     proxy.DefaultPolicy(),
 		repo:       repo,
 		logger:     logger,
 	}
+}
+
+// WithPolicy replaces the routing policy this relay checks before it sends.
+func (r *UpstreamRelay) WithPolicy(policy proxy.Policy) *UpstreamRelay {
+	r.policy = policy
+	return r
 }
 
 func (r *UpstreamRelay) WithDownstream(cmdr DownstreamCommander, sessions activeSessionRepo) *UpstreamRelay {
@@ -194,6 +208,15 @@ func (r *UpstreamRelay) Close() {
 }
 
 func (r *UpstreamRelay) Forward(ctx context.Context, chargerID string, action string, payload any) error {
+	if r.policy.IsOutboundAction(action) && !r.policy.ShouldForwardOutbound(action) {
+		r.logger.Warn("relay: refusing to forward a local-only action",
+			"charger", chargerID,
+			"action", action,
+			"decision", r.policy.Decide(proxy.DirectionOutbound, action).String(),
+		)
+		return fmt.Errorf("%w: %s", ErrLocalOnlyAction, action)
+	}
+
 	r.mu.RLock()
 	entry, ok := r.clients[chargerID]
 	r.mu.RUnlock()

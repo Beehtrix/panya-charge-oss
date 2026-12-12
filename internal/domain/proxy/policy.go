@@ -165,6 +165,24 @@ func (p Policy) Decide(dir Direction, action string) RouteDecision {
 	return DecisionLocalOnly
 }
 
+// IsOutboundAction reports whether the policy has a rule for action in the
+// outbound direction. Actions without a rule fall back to DecisionLocalOnly in
+// Decide, but a fallback is not the same as a rule: a send path that guards
+// itself with this can tell a known outbound action from an unknown one.
+func (p Policy) IsOutboundAction(action string) bool {
+	_, ok := p.outbound[action]
+	return ok
+}
+
+// ShouldForwardOutbound reports whether an outbound action may be sent to the
+// upstream vendor cloud. Actions the policy does not know are not forwarded.
+func (p Policy) ShouldForwardOutbound(action string) bool {
+	if !p.IsOutboundAction(action) {
+		return false
+	}
+	return p.Decide(DirectionOutbound, action).ShouldForward()
+}
+
 // Merge applies per-charger overrides on top of this policy. The override map
 // uses the same action strings as keys and RouteDecision values. Only actions
 // present in the override map are changed; all others keep their default decision.
